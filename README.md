@@ -26,13 +26,32 @@ MoorPy directly. To regenerate the table:
 python -m fowfsim.mooring_table
 ```
 
+## Solver and speed
+
+Each `take_step` solves the coupled wake / mooring fixed point with Anderson
+acceleration (one FLORIS run per pass, typically 2–4 passes). The settings live in
+`sim.solver_options` (`method="anderson"` or `"relaxation"`, `tol` in m, `max_iter`, …),
+and `sim.last_solve` holds `(converged, residual, iterations)` for the last step.
+
+`build_fowfsim(..., fast_relayout=True)` also skips FLORIS's full model rebuild when
+turbines move. It gives identical FLORIS outputs and roughly a further 2–3x speedup, but
+it relies on private FLORIS internals (checked with FLORIS 4.6–4.7), so it is off by
+default.
+
+To time the solver against the original implementation (commit `0706b6b`):
+
+```bash
+python benchmarks/benchmark_solver.py --output benchmarks/results_speedup.md
+```
+
 ## Layout
 
 ```
 fowfsim/
-  builder.py        build_fowfsim, rated power, LookupMooring
-  simulator.py      FOWFSim, FlorisFOWFSim, MoorPyMooring (MoorPy)
+  builder.py        build_fowfsim, rated power
+  simulator.py      FOWFSim, FlorisFOWFSim, MoorPyMooring, LookupMooring
   mooring_table.py  mooring lookup table generator
   inputs/           FLORIS config, sim_cfg.YAML, turbine files
   data/             NREL5MW_Mooring_Table.npz
+benchmarks/         solver timing / equivalence harness
 ```

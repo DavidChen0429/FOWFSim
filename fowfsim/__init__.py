@@ -7,12 +7,11 @@ from .builder import (
     FLORIS_FILE,
     MOORING_TABLE,
     SIM_CONFIG,
-    LookupMooring,
     build_fowfsim,
     farm_rated_power,
     rated_power,
 )
-from .simulator import FOWFSim, FlorisFOWFSim, MoorPyMooring
+from .simulator import FOWFSim, FlorisFOWFSim, LookupMooring, MoorPyMooring
 
 __all__ = [
     "build_fowfsim",

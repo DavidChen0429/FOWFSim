@@ -1,6 +1,9 @@
 from floris import FlorisModel
+from floris.core import State, TurbineGrid
 from abc import ABC, abstractmethod
+from pathlib import Path
 
+import json
 import numpy as np
 import moorpy as mp
 import floris.flow_visualization as flowviz
@@ -8,14 +11,30 @@ import floris.layout_visualization as layoutviz
 import matplotlib.pyplot as plt
 import warnings
 import yaml
+from scipy.interpolate import RegularGridInterpolator
 
 AVAILABLE_FARM_MODELS = [
     'floris'
 ]
 
 AVAILABLE_MOORING_MODELS = [
-    'moorpy'
+    'moorpy',
+    'lookup',
 ]
+
+DEFAULT_MOORING_TABLE = (
+    Path(__file__).resolve().parent / 'data' / 'NREL5MW_Mooring_Table.npz'
+)
+
+# defaults for the coupled wake / mooring repositioning solve
+DEFAULT_SOLVER_OPTIONS = dict(
+    method='anderson', # 'anderson' or 'relaxation'
+    max_iter=20,       # max FLORIS evaluations per solve
+    tol=1e-1,          # [m] on ||G(x) - x||
+    m=3,               # Anderson memory
+    beta=1.0,          # Anderson mixing
+    alpha=0.5,         # relaxation factor (method='relaxation' only)
+)
 
 class FOWFSim(ABC):
     '''
@@ -123,18 +142,26 @@ class FlorisFOWFSim(FOWFSim):
             fmodel:FlorisModel=None,
             wind_speed:float=None,
             wind_direction:float=None,
+            moor_table_path:str=None,
+            fast_relayout:bool=False,
     ):
         '''
         :param neutral_positions: numpy array of turbine neutral layout (2, N)
         :type neutral_positions: np.ndarray
         :param farm_model: name of farm simulator model to be used
         :type farm_model: str
-        :param moor_model: name of mooring system model to be used
+        :param moor_model: name of mooring system model ('moorpy' or 'lookup')
         :type moor_model: str
         :param sim_config: path to YAML containing extra simulation  parameters
         :type sim_config: str
         :param fmodel: FLORIS simulator
         :type fmodel: FlorisModel
+        :param moor_table_path: mooring lookup table (moor_model='lookup'),
+            defaults to the packaged NREL 5MW table
+        :type moor_table_path: str
+        :param fast_relayout: rebuild only the layout-dependent parts of FLORIS
+            when moving turbines (uses private FLORIS internals; default off)
+        :type fast_relayout: bool
         '''
         super().__init__(
             neutral_positions,
@@ -159,22 +186,41 @@ class FlorisFOWFSim(FOWFSim):
         self.available_turbines = np.ones(self.n_turbines, dtype=bool)
 
         # set mooring model
-        self.moor = self._init_moor(moor_model)
+        self.ms = self._init_moor(moor_model, moor_table_path)
+
+        # repositioning solver settings (see DEFAULT_SOLVER_OPTIONS) and the
+        # (converged, residual_norm, iterations) of the last solve
+        self.solver_options = dict(DEFAULT_SOLVER_OPTIONS)
+        self.last_solve = None
+
+        # opt-in partial FLORIS rebuild on relayout (see _set_layout_and_yaws)
+        self.fast_relayout = fast_relayout
 
         # warm-start state: last converged repositioned layout
         self.warm_layout = None
+        self.net_yaws = None
 
     def _init_moor(
                 self,
-                moor_model:str=None
+                moor_model:str=None,
+                moor_table_path:str=None,
     ):
         '''
-        helper to instantiate the appropriate mooring model 
+        helper to instantiate the appropriate mooring model
         '''
         moor_options = self.sim_config['mooring_options']
-        match moor_model.lower():
+        match (moor_model or '').lower():
             case 'moorpy':
-                self.ms = MoorPyMooring(moor_options)
+                ms = MoorPyMooring(moor_options)
+                ms.warm_start = True
+                return ms
+            case 'lookup':
+                return LookupMooring(
+                    moor_table_path or DEFAULT_MOORING_TABLE,
+                    expected_options=moor_options,
+                )
+            case _:
+                return None
 
     def make_observation(self):
         '''
@@ -219,36 +265,28 @@ class FlorisFOWFSim(FOWFSim):
         :param initial_layout: explicit initial layout guess, overrides warm-start
         :type initial_layout: np.ndarray
         '''
-        
-        self.fmodel.set(yaw_angles=[action]) # [action] -> FLORIS required shape
         self.applied_yaws = action
 
         if initial_layout is None and warm_start and self.warm_layout is not None:
             initial_layout = self.warm_layout
 
-        converged, change_in_pos, i = self.solve_repositioning(
-            max_iter=20, tol=1e-1, initial_layout=initial_layout
+        # the solve leaves FLORIS run at the returned layout and net yaws, so no
+        # further set() / run() is needed afterwards
+        converged, residual, i = self.solve_repositioning(
+            initial_layout=initial_layout, **self.solver_options
         )
+        self.last_solve = (converged, residual, i)
         if not converged:
             warnings.warn(
-                f'repositioning solve did not converge: {change_in_pos:0.6f}',
+                f'repositioning solve did not converge: {residual:0.6f}',
                 UserWarning
             )
 
-        repositioned_layout_x, repositioned_layout_y = self.repositioned_layout
-        net_yaws = self.net_yaws
-
-        self.fmodel.set(
-            layout_x=repositioned_layout_x,
-            layout_y=repositioned_layout_y,
-            yaw_angles=net_yaws
-        )
-
-        if reset: # compute wake-less power
+        if reset: # compute wake-less power, then restore the waked solution
             self.fmodel.run_no_wake()
             self.greedy_no_wake_power = self.fmodel.get_farm_power().item()
+            self.fmodel.run()
 
-        self.fmodel.run()
         self.sim_steps += 1
         self.warm_layout = self.repositioned_layout.copy()
 
@@ -269,15 +307,18 @@ class FlorisFOWFSim(FOWFSim):
         # reset steps, layout, and yaw information
         self.sim_steps = 0
         self.warm_layout = None
-        layout_x, layout_y = self.neutral_positions
-        self.fmodel.set(layout_x=layout_x, layout_y=layout_y)
         self.applied_yaws = None
         self.net_yaws = None
+        if self.ms is not None:
+            self.ms.reset()
 
-        # reset wind condition
+        # reset layout and wind condition (one FLORIS rebuild)
+        layout_x, layout_y = self.neutral_positions
         self.wind_speed = wind_speed
         self.wind_direction = wind_direction
         self.fmodel.set(
+            layout_x=layout_x,
+            layout_y=layout_y,
             wind_speeds=[self.wind_speed],
             wind_directions=[self.wind_direction]
         )
@@ -322,58 +363,153 @@ class FlorisFOWFSim(FOWFSim):
 
     def solve_repositioning(
             self,
-            max_iter:int=25,
-            tol:float=1e-3,
-            initial_layout=None
+            max_iter:int=20,
+            tol:float=1e-1,
+            initial_layout=None,
+            method:str='anderson',
+            m:int=3,
+            beta:float=1.0,
+            alpha:float=0.5,
     ):
         '''
-        iteratively solve for the steady state repositioned layout
-        
-        :param max_iter: maximum number of iteration steps to conduct
+        solve the coupled wake / mooring fixed point x = G(x) for the steady
+        state repositioned layout, where x is the flattened (2N) layout and
+        G(x) = neutral + mooring(F_aero(FLORIS(x, yaws))).
+
+        Each pass costs one FLORIS set() + run() at the current iterate x_k.
+        The solve stops when ||G(x_k) - x_k|| <= tol and keeps x_k, so FLORIS is
+        left run at the returned layout and net yaws.
+
+        :param max_iter: maximum number of FLORIS evaluations
         :type max_iter: int
-        :param tol: convergence tolerance for the change in farm layout 
+        :param tol: convergence tolerance [m] on ||G(x) - x||
         :type tol: float
         :param initial_layout: initial guess for the layout (warm start)
         :type initial_layout: np.ndarray
+        :param method: 'anderson' (Anderson acceleration, type II) or
+            'relaxation' (fixed relaxation x <- x + alpha * (G(x) - x))
+        :type method: str
+        :param m: Anderson memory (number of past residual differences)
+        :type m: int
+        :param beta: Anderson mixing parameter (1 -> undamped)
+        :type beta: float
+        :param alpha: relaxation factor for method='relaxation'
+        :type alpha: float
+        :return: (converged, residual_norm, iterations)
         '''
+        method = method.lower()
+        if method not in ('anderson', 'relaxation'):
+            raise ValueError(f'unknown repositioning method: {method!r}')
+
+        neutral = np.asarray(self.neutral_positions, dtype=float)
+        start = neutral if initial_layout is None else initial_layout
+        x = np.array(start, dtype=float).reshape(-1)
+        g_neutral = neutral.reshape(-1)
+
+        if self.applied_yaws is None:
+            commanded = np.zeros(self.n_turbines)
+        else:
+            commanded = np.asarray(self.applied_yaws, dtype=float).reshape(-1)
+        net_yaws = commanded[None, :] # platform yaw unknown on the first pass
+
+        g_hist, r_hist = [], []
+        prev_res = None
+        res_norm = np.inf
         converged = False
         iteration = 0
 
-        if initial_layout is not None:
-            self.repositioned_layout = np.copy(initial_layout)
-        else:
-            self.repositioned_layout = np.copy(self.neutral_positions)
-
-        # init solve with neutral positions or warm-start layout
-        layout_x, layout_y = self.repositioned_layout
-        self.fmodel.set(layout_x=layout_x, layout_y=layout_y)
-        self.ms.reset()
-
-        while not converged and iteration <= max_iter:
-            # run simulation and get aero forces and repositioned layout
+        while iteration < max_iter:
+            # evaluate G at the current iterate
+            layout = x.reshape(2, -1)
+            self._set_layout_and_yaws(layout[0], layout[1], net_yaws)
             self.fmodel.run()
+            iteration += 1
+            self.repositioned_layout = layout.copy()
+            self.net_yaws = net_yaws
+
             faero = self.get_aero_forces()
             repos_xys, ptfm_yaws = self.ms.solve(faero)
+            g = g_neutral + np.asarray(repos_xys, dtype=float).reshape(-1)
+            r = g - x
+            res_norm = float(np.linalg.norm(r))
 
-            # check convergence by change in layout
-            new_pos = self.neutral_positions + repos_xys
-            alpha = 0.5
-            self.repositioned_layout = (
-                (1 - alpha) * self.repositioned_layout + alpha * new_pos
-            )
-            change_in_pos = np.linalg.norm(new_pos - self.repositioned_layout)
-            if change_in_pos <= tol:
+            if res_norm <= tol:
                 converged = True
+                break
 
-            iteration += 1
+            net_yaws = commanded[None, :] + np.asarray(ptfm_yaws, dtype=float)
 
-            # reset simulator to new layout estimate
-            layout_x, layout_y = self.repositioned_layout
-            yaws = self.fmodel.core.farm.yaw_angles + ptfm_yaws
-            self.net_yaws = yaws
-            self.fmodel.set(layout_x=layout_x, layout_y=layout_y, yaw_angles=yaws)
+            # next iterate
+            if method == 'relaxation':
+                x = x + alpha * r
+            elif prev_res is not None and res_norm > 1.5 * prev_res:
+                # safeguard: residual grew, restart history with a damped step
+                g_hist, r_hist = [g], [r]
+                x = x + 0.5 * r
+            else:
+                g_hist.append(g)
+                r_hist.append(r)
+                if len(r_hist) > m + 1:
+                    g_hist.pop(0)
+                    r_hist.pop(0)
+                if len(r_hist) == 1: # plain Picard step
+                    x = x + beta * r
+                else:
+                    dR = np.diff(np.column_stack(r_hist), axis=1)
+                    dG = np.diff(np.column_stack(g_hist), axis=1)
+                    gamma = np.linalg.lstsq(dR, r, rcond=None)[0]
+                    dX = dG - dR
+                    x = x + beta * r - (dX + beta * dR) @ gamma
+            prev_res = res_norm
 
-        return converged, change_in_pos, iteration
+        return converged, res_norm, iteration
+
+    def _set_layout_and_yaws(self, layout_x, layout_y, yaw_angles):
+        '''
+        move the turbines and set the yaws in FLORIS before a run().
+
+        FlorisModel.set() rebuilds the whole FLORIS Core from a dict on every
+        call. With `self.fast_relayout` True, only the layout-dependent parts
+        (turbine coordinates, rotor grid, sorted per-turbine properties) are
+        rebuilt, mirroring floris.core.Core.__attrs_post_init__. This relies on
+        private FLORIS internals (checked against FLORIS 4.6-4.7) and falls
+        back to set() when the model setup is not the supported one.
+        '''
+        fmodel = self.fmodel
+        core = fmodel.core
+        if not (
+            self.fast_relayout
+            and core.solver['type'] == 'turbine_grid'
+            and fmodel._wind_data is None
+            and len(layout_x) == core.farm.n_turbines
+        ):
+            fmodel.set(layout_x=layout_x, layout_y=layout_y, yaw_angles=yaw_angles)
+            return
+
+        farm = core.farm
+        n_findex = core.flow_field.n_findex
+        farm.layout_x = np.asarray(layout_x, dtype=float)
+        farm.layout_y = np.asarray(layout_y, dtype=float)
+
+        # run() leaves these per-turbine arrays expanded to (n_findex, N);
+        # restore the 1-D definitions a fresh Core starts from
+        farm.construct_hub_heights()
+        farm.construct_rotor_diameters()
+        farm.construct_turbine_TSRs()
+        farm.construct_turbine_ref_tilts()
+        farm.construct_turbine_correct_cp_ct_for_tilt()
+        farm.set_tilt_to_ref_tilt(n_findex)
+
+        core.grid = TurbineGrid(
+            turbine_coordinates=farm.coordinates,
+            turbine_diameters=farm.rotor_diameters,
+            wind_directions=core.flow_field.wind_directions,
+            grid_resolution=core.solver['turbine_grid_points'],
+        )
+        farm.expand_farm_properties(n_findex, core.grid.sorted_coord_indices)
+
+        farm.set_yaw_angles(np.asarray(yaw_angles, dtype=float))
+        core.state = State.UNINITIALIZED
 
     def get_powers(self):
         return self.fmodel.get_turbine_powers().squeeze()
@@ -533,6 +669,11 @@ class MoorPyMooring():
         # set mooring system
         self.ms = ms
 
+        # per-turbine warm start of the equilibrium solves (off by default so
+        # that standalone use, e.g. table generation, starts from zero offset)
+        self.warm_start = False
+        self._r6_last = []
+
         # init mooring system and test solve
         self.ms.initialize()
         try:
@@ -547,31 +688,136 @@ class MoorPyMooring():
         '''
         Docstring for solve
         
-        :param forces: aerodynamic (x & y) forces acting on each turbines (2, N)
+        :param forces: aerodynamic (x & y) forces acting on each turbines (N, 2)
         :type forces: np.ndarray
         :return positions: turbine movements relative to their neutral positions
         :type positions: np.ndarray
-        '''        
+
+        With `self.warm_start` True, each turbine's equilibrium solve starts
+        from that turbine's last solved platform state instead of zero offset.
+        '''
+        forces = np.asarray(forces, dtype=float)
+        use_warm = self.warm_start and len(self._r6_last) == len(forces)
+        if not use_warm:
+            self._r6_last = [None] * len(forces)
+
         repos_xy = []
         ptfm_yaws = []
-        for fx, fy in forces:
-            self.reset()
+        for k, (fx, fy) in enumerate(forces):
+            self.reset_body()
             if np.linalg.norm((fx, fy)) < 1e1: # dont resolve for small force
                 repos_xy.append(np.zeros(2))
                 ptfm_yaws.append(0)
             else:
+                if use_warm and self._r6_last[k] is not None:
+                    self.ms.bodyList[0].r6[:] = self._r6_last[k]
                 self.ms.bodyList[0].f6Ext = np.array([
                     fx, fy, 0, 0, fx*self.moment_arm, 0
-                ]) 
+                ])
                 self.ms.solveEquilibrium3()
-                repos_xy.append(self.ms.bodyList[0].r6[[0, 1]])
-                ptfm_yaws.append(np.rad2deg(self.ms.bodyList[0].r6[3]))
+                r6 = np.array(self.ms.bodyList[0].r6, dtype=float)
+                self._r6_last[k] = r6
+                repos_xy.append(r6[[0, 1]])
+                ptfm_yaws.append(np.rad2deg(r6[3]))
 
         # NOTE: Currently do not solve for z-direction movement and platform
         #       yaw contribution assumed to be negligible (returned as 0). Could
         #       add platform yaws by adjusting angle to be relative to wind dir.
         return np.array(repos_xy).T, np.array(0)
 
-    def reset(self):
+    def reset_body(self):
+        '''put the platform back at zero offset with no external load'''
         self.ms.bodyList[0].r6[:] = 0.0
         self.ms.bodyList[0].f6Ext = np.zeros(6)
+
+    def reset(self):
+        '''reset the platform and forget the warm-start states'''
+        self.reset_body()
+        self._r6_last = []
+
+
+class LookupMooring():
+    '''
+    quasi-static mooring surrogate: interpolates a precomputed MoorPy table
+    mapping the aerodynamic force (fx, fy) [N] on one FOWT to its platform
+    displacement (dx, dy) [m] (generated by `python -m fowfsim.mooring_table`)
+    '''
+
+    def __init__(
+            self,
+            table_path=DEFAULT_MOORING_TABLE,
+            expected_options:dict=None,
+    ):
+        '''
+        :param table_path: path to the .npz lookup table
+        :param expected_options: mooring_options the simulation is configured
+            with; a warning is issued if the table was built with others
+        '''
+        data = np.load(table_path)
+        self.table_path = Path(table_path)
+        self.fx = np.asarray(data['fx'], dtype=float)
+        self.fy = np.asarray(data['fy'], dtype=float)
+        self._interp_dx = RegularGridInterpolator(
+            (self.fx, self.fy),
+            np.asarray(data['dx'], dtype=float),
+            method='linear',
+            bounds_error=False,
+            fill_value=None,
+        )
+        self._interp_dy = RegularGridInterpolator(
+            (self.fx, self.fy),
+            np.asarray(data['dy'], dtype=float),
+            method='linear',
+            bounds_error=False,
+            fill_value=None,
+        )
+        self._warned = False
+
+        if expected_options is not None and 'mooring_options' in data:
+            stored = json.loads(str(data['mooring_options']))
+            expected = json.loads(json.dumps(expected_options))
+            if stored != expected:
+                warnings.warn(
+                    f'mooring lookup table {self.table_path.name} was built with '
+                    'different mooring_options than the simulation config; '
+                    'regenerate it with `python -m fowfsim.mooring_table`',
+                    UserWarning,
+                )
+
+    def reset(self):
+        pass
+
+    def solve(self, forces):
+        '''
+        :param forces: aerodynamic (x & y) forces on each turbine (N, 2)
+        :return: displacements (2, N) and platform yaws (0)
+        '''
+        forces = np.asarray(forces, dtype=float)
+        fx = forces[:, 0]
+        fy = forces[:, 1]
+
+        fx_clipped = np.clip(fx, self.fx[0], self.fx[-1])
+        fy_clipped = np.clip(fy, self.fy[0], self.fy[-1])
+
+        out_of_range = (
+            np.any(fx < self.fx[0])
+            or np.any(fx > self.fx[-1])
+            or np.any(fy < self.fy[0])
+            or np.any(fy > self.fy[-1])
+        )
+        if out_of_range and not self._warned:
+            warnings.warn(
+                'Mooring lookup table force out of range; clipping to bounds.',
+                UserWarning,
+            )
+            self._warned = True
+
+        points = np.column_stack([fx_clipped, fy_clipped])
+        dx = np.asarray(self._interp_dx(points), dtype=float)
+        dy = np.asarray(self._interp_dy(points), dtype=float)
+
+        small = np.hypot(fx, fy) < 1e1
+        dx[small] = 0.0
+        dy[small] = 0.0
+
+        return np.vstack([dx, dy]), np.array(0)
