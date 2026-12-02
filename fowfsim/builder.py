@@ -39,11 +39,14 @@ def build_fowfsim(
     moor_model="lookup",
     moor_table_path=None,
     fast_relayout=False,
+    moor_interp="cubic",
 ):
     """Build the FLORIS + MoorPy quasi-static FOWF simulator from turbine positions.
 
     `fast_relayout=True` opts into a partial FLORIS rebuild when turbines move
     (faster, but relies on private FLORIS internals).
+    `moor_interp` sets the mooring lookup table interpolation: "cubic" (default,
+    C2 bicubic spline) or "linear" (bilinear).
     """
     if layout_x is None or layout_y is None:
         raise ValueError("layout_x and layout_y are required")
@@ -84,6 +87,7 @@ def build_fowfsim(
         fmodel,
         moor_table_path=table_path,
         fast_relayout=fast_relayout,
+        moor_interp=moor_interp,
     )
 
     if available_turbines is None:

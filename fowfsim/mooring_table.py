@@ -16,11 +16,13 @@ from pathlib import Path
 
 import numpy as np
 import yaml
-from scipy.interpolate import RegularGridInterpolator
-
 from .builder import MOORING_TABLE as DEFAULT_OUTPUT
 from .builder import SIM_CONFIG
-from .simulator import MoorPyMooring
+from .simulator import (
+    MOORING_TABLE_INTERP_METHODS,
+    MoorPyMooring,
+    make_table_interpolator,
+)
 
 FORCE_MIN = -5.0e6
 FORCE_MAX = 5.0e6
@@ -79,29 +81,29 @@ def build_table(mooring_options, n_grid, force_min, force_max, grid_power):
 
 
 def validate_table(ms, fx_grid, fy_grid, dx, dy, n_samples=20, seed=0):
-    interp_dx = RegularGridInterpolator((fx_grid, fy_grid), dx)
-    interp_dy = RegularGridInterpolator((fx_grid, fy_grid), dy)
+    """Compare each table interpolation against MoorPy at random forces.
 
+    Returns {method: errors [m]} for every method in MOORING_TABLE_INTERP_METHODS.
+    """
     rng = np.random.default_rng(seed)
     fx = rng.uniform(fx_grid[0], fx_grid[-1], n_samples)
     fy = rng.uniform(fy_grid[0], fy_grid[-1], n_samples)
+    points = np.column_stack([fx, fy])
 
-    errors = []
-    for fxi, fyi in zip(fx, fy):
-        repos_xy, _ = ms.solve(np.array([[fxi, fyi]]))
-        table_dx = float(interp_dx((fxi, fyi)))
-        table_dy = float(interp_dy((fxi, fyi)))
-        errors.append(
-            np.hypot(table_dx - repos_xy[0, 0], table_dy - repos_xy[1, 0])
+    ref = np.array([ms.solve(np.array([p]))[0][:, 0] for p in points])
+
+    errors = {}
+    for method in MOORING_TABLE_INTERP_METHODS:
+        table_dx = make_table_interpolator(fx_grid, fy_grid, dx, method)(points)
+        table_dy = make_table_interpolator(fx_grid, fy_grid, dy, method)(points)
+        err = np.hypot(table_dx - ref[:, 0], table_dy - ref[:, 1])
+        errors[method] = err
+        print(
+            f"validation ({n_samples} random forces, {method}): "
+            f"mean error = {err.mean():.6f} m, "
+            f"max error = {err.max():.6f} m",
+            flush=True,
         )
-
-    errors = np.asarray(errors)
-    print(
-        f"validation ({n_samples} random forces): "
-        f"mean error = {errors.mean():.6f} m, "
-        f"max error = {errors.max():.6f} m",
-        flush=True,
-    )
     return errors
 
 

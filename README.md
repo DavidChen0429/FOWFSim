@@ -20,7 +20,16 @@ See [`example.py`](example.py) for a full walkthrough (greedy vs. yawed, platfor
 
 By default the mooring response comes from the precomputed NREL 5MW lookup table
 (`fowfsim/data/NREL5MW_Mooring_Table.npz`). Pass `moor_model="moorpy"` to solve with
-MoorPy directly. To regenerate the table:
+MoorPy directly.
+
+The table is interpolated with a C² bicubic spline that passes through every MoorPy
+node, so the force-to-offset map and its gradients are smooth. Off the nodes it is
+also closer to MoorPy than bilinear: about 0.07 m vs 0.17 m mean error over 150
+off-node checks. Pass `moor_interp="linear"` to `build_fowfsim`, or `method="linear"`
+to `LookupMooring`, for the previous bilinear interpolation, which has slope jumps at
+the grid lines.
+
+To regenerate the table:
 
 ```bash
 python -m fowfsim.mooring_table
