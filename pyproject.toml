@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fowfsim"
+version = "0.1.0"
+description = "Low-fidelity steady-state floating offshore wind farm model using FLORIS and MoorPy"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pyyaml",
+    "matplotlib",
+    "floris",
+    "moorpy",
+]
+
+[tool.setuptools]
+packages = ["fowfsim"]
+
+[tool.setuptools.package-data]
+fowfsim = [
+    "data/*.npz",
+    "inputs/*.yaml",
+    "inputs/*.YAML",
+    "inputs/turbine_files/*.yaml",
+]
