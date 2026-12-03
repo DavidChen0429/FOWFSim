@@ -10,3 +10,6 @@ dist/
 outputs/
 
 FOWFSim_speedup_plan.md
+# Local FOWFSim vs FOWFSim-Dyn comparison
+benchmarks/compare_dyn.py
+benchmarks/results_fowfsim_vs_dyn.md
