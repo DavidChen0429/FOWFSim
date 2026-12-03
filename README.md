@@ -47,11 +47,9 @@ turbines move. It gives identical FLORIS outputs and roughly a further 2–3x sp
 it relies on private FLORIS internals (checked with FLORIS 4.6–4.7), so it is off by
 default.
 
-To time the solver against the original implementation (commit `0706b6b`):
-
-```bash
-python benchmarks/benchmark_solver.py --output benchmarks/results_speedup.md
-```
+Benchmarks (solver timing against the original implementation, commit `0706b6b`, and
+the comparison with FOWFSim-Dyn) are kept locally in `benchmarks/`, which is not part of
+the repository; their results are recorded in `benchmarks/log.md`.
 
 ## Layout
 
@@ -62,5 +60,4 @@ fowfsim/
   mooring_table.py  mooring lookup table generator
   inputs/           FLORIS config, sim_cfg.YAML, turbine files
   data/             NREL5MW_Mooring_Table.npz
-benchmarks/         solver timing / equivalence harness
 ```
